@@ -1,0 +1,100 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate PHP ${{ matrix.php }} & Unit Tests
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.0', '8.1', '8.2', '8.3', '8.4']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP ${{ matrix.php }}
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: mbstring
+          tools: none
+
+      - name: Lint PHP files
+        run: |
+          php -l online-elallas-woocommerce.php
+          php -l uninstall.php
+          php -l tests/bootstrap.php
+          php -l tests/plugin.test.php
+
+      - name: Run unit tests
+        run: php tests/plugin.test.php
+
+  package:
+    name: Build Plugin ZIP & Check Version
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify version consistency across plugin header, constant, and readme.txt
+        run: |
+          HDR_VER=$(grep -E '^\s*\*\s*Version:' online-elallas-woocommerce.php | awk '{print $3}')
+          CONST_VER=$(grep -E "define\( 'WCEL_VERSION'" online-elallas-woocommerce.php | sed -E "s/.*'WCEL_VERSION', '([^']+)'.*/\1/")
+          README_VER=$(grep -E '^Stable tag:' readme.txt | awk '{print $3}')
+          echo "Header=${HDR_VER} Const=${CONST_VER} Readme=${README_VER}"
+          test -n "${HDR_VER}"
+          test "${HDR_VER}" = "${CONST_VER}"
+          test "${HDR_VER}" = "${README_VER}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            echo "Tag=${TAG_VER}"
+            test "${TAG_VER}" = "${HDR_VER}"
+          fi
+
+      - name: Build installable plugin ZIP
+        run: bash scripts/build-zip.sh
+
+      - name: Upload ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: online-elallas-woocommerce-zip
+          path: dist/online-elallas-woocommerce.zip
+
+  release:
+    name: Publish GitHub Release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download ZIP artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: online-elallas-woocommerce-zip
+          path: dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/online-elallas-woocommerce.zip --clobber
+          else
+            gh release create "${TAG}" dist/online-elallas-woocommerce.zip \
+              --title "${TAG}" \
+              --generate-notes
+          fi
